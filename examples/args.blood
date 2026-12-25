@@ -1,0 +1,24 @@
+#!/usr/bin/env blood-script
+namespace args_demo;
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out = std.bytes.Bytes.new()
+        out.push_str("count=")
+        out.push_u64(args.len())
+        let i: u64 = 0u64
+        while i < args.len() {
+            out.push_str(" [")
+            out.push_str(args[i])
+            out.push_byte(93u8)
+            i = i + 1u64
+        }
+        out.push_byte(10u8)
+        let _ = try {
+            std.sys.Stdio.write_out(out.view_of())?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

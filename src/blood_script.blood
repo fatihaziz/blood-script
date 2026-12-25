@@ -1,0 +1,1134 @@
+namespace blood_script;
+
+// blood-script: single-file script runner and content-addressed build cache for Blood.
+// Copyright (C) 2026 Fatih Aziz
+// Licensed under GNU AGPL-3.0-only (see LICENSE).
+
+pub const VERSION: str = "0.1.0";
+pub const CACHE_SCHEMA: str = "blood-script-v1";
+
+@derive(std.Eq, std.Show)
+pub struct ScriptError {
+    pub message: str,
+    pub exit_code: u8,
+}
+
+@derive(std.Eq, Copy, std.Show)
+pub enum Profile {
+    Dev,
+    Release,
+}
+
+pub struct RunConfig {
+    pub target: str,
+    pub is_expr: bool,
+    pub profile: Profile,
+    pub opt_level: Option<str>,
+    pub force: bool,
+    pub clear_cache: bool,
+    pub print_cache_path: bool,
+    pub keep_temp: bool,
+    pub verbose: bool,
+    pub cache_dir_override: Option<str>,
+    pub script_args: Vec<str>,
+}
+
+pub enum CliAction {
+    Run(RunConfig),
+    PrintHelp,
+    PrintVersion,
+    ClearCacheOnly { cache_dir_override: Option<str>, verbose: bool },
+    PrintCacheRoot { cache_dir_override: Option<str> },
+}
+
+pub struct FrontmatterResult {
+    pub manifest: Option<str>,
+    pub clean_source: str,
+}
+
+pub struct PreparedScript {
+    pub cache_key: str,
+    pub pkg_name: str,
+    pub module_name: str,
+    pub entry: str,
+    pub has_manifest_entry: bool,
+    pub manifest: str,
+    pub source: str,
+}
+
+// ---- small helpers ---------------------------------------------------------
+
+fn err(msg: str) -> ScriptError {
+    ScriptError { message: msg.clone(), exit_code: 1u8 }
+}
+
+fn cli_err(msg: str) -> ScriptError {
+    ScriptError { message: msg.clone(), exit_code: 2u8 }
+}
+
+fn write_stdout_str(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn writeln_stdout(s: str) needs { std.sys.Stdio } {
+    write_stdout_str("${s}\n")
+}
+
+fn writeln_stderr(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn slice_owned(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let hi = if end > s.len() { s.len() } else { end }
+    let v: view str = s[start..hi]
+    v.to_owned()
+}
+
+fn normalize_newlines(s: str) -> str {
+    s.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+fn is_windows() -> bool {
+    std.os.target() is .Windows
+}
+
+pub fn normalize_slashes(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn trim_start_ws(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && is_ws(s.byte(i)) {
+        i = i + 1u64
+    }
+    slice_owned(s, i, s.len())
+}
+
+fn strip_outer_quotes(s: str) -> str {
+    if s.len() >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len() - 1u64) == 34u8 {
+        slice_owned(s, 1u64, s.len() - 1u64)
+    } else {
+        s.clone()
+    }
+}
+
+pub fn is_absolute_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.byte(0u64) == 47u8 || p.byte(0u64) == 92u8 {
+        return true
+    }
+    if p.len() >= 3u64 && is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == 58u8 {
+        let sep = p.byte(2u64)
+        return sep == 47u8 || sep == 92u8
+    }
+    false
+}
+
+pub fn join_path(base: str, child: str) -> str {
+    let b = normalize_slashes(base)
+    let c = normalize_slashes(child)
+    if b.is_empty() { return c }
+    if c.is_empty() { return b }
+    if b.ends_with("/") {
+        "${b}${c}"
+    } else {
+        "${b}/${c}"
+    }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let p = normalize_slashes(path)
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let i = end
+    while i > 0u64 {
+        i = i - 1u64
+        if p.byte(i) == 47u8 {
+            if i == 0u64 { return "/" }
+            if i == 2u64 && is_ascii_alpha(p.byte(0u64)) && p.byte(1u64) == 58u8 {
+                return slice_owned(p, 0u64, 3u64)
+            }
+            return slice_owned(p, 0u64, i)
+        }
+    }
+    "."
+}
+
+pub fn file_stem(path: str) -> str {
+    let p = normalize_slashes(path)
+    let start: u64 = 0u64
+    let i = p.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if p.byte(i) == 47u8 {
+            start = i + 1u64
+            break
+        }
+    }
+    let name = slice_owned(p, start, p.len())
+    let dot: Option<u64> = .None
+    let j = name.len()
+    while j > 0u64 {
+        j = j - 1u64
+        if name.byte(j) == 46u8 {
+            dot = .Some(j)
+            break
+        }
+    }
+    match dot {
+        .Some(idx) => {
+            if idx == 0u64 { name } else { slice_owned(name, 0u64, idx) }
+        }
+        .None => name,
+    }
+}
+
+pub fn sanitize_pkg_name(raw: str) -> str {
+    let lower = ascii_lower(raw)
+    let out = std.bytes.Bytes.with_capacity(lower.len() + 1u64)
+    let i: u64 = 0u64
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if is_ident_char(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+        i = i + 1u64
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "script" }
+    if s.is_empty() {
+        return "script"
+    }
+    if is_ascii_digit(s.byte(0u64)) {
+        return "_${s}"
+    }
+    s
+}
+
+// ---- CLI argument parsing --------------------------------------------------
+
+fn valid_opt_level(val: str) -> bool {
+    val == "0" || val == "1" || val == "2" || val == "3" || val == "s" || val == "z"
+}
+
+fn require_flag_value(args: [str], i: u64, flag: str) -> str fails { ScriptError } {
+    if i + 1u64 >= args.len() {
+        fail cli_err("missing value for ${flag}")
+    }
+    args[i + 1u64].clone()
+}
+
+pub fn parse_args(args: [str]) -> CliAction fails { ScriptError } {
+    let profile: Profile = .Dev
+    let opt_level: Option<str> = .None
+    let force = false
+    let clear_cache = false
+    let print_cache_path = false
+    let keep_temp = false
+    let verbose = false
+    let cache_dir_override: Option<str> = .None
+    let is_expr = false
+    let target = ""
+    let has_target = false
+    let script_args = Vec.new<str>()
+
+    let i: u64 = 0u64
+    let end_of_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_of_flags && a == "--" {
+            end_of_flags = true
+            i = i + 1u64
+            continue
+        }
+        if !end_of_flags && a.starts_with("-") && a != "-" {
+            if a == "-h" || a == "--help" {
+                return .PrintHelp
+            } else if a == "-V" || a == "--version" {
+                return .PrintVersion
+            } else if a == "-v" || a == "--verbose" {
+                verbose = true
+                i = i + 1u64
+            } else if a == "--dev" {
+                profile = .Dev
+                i = i + 1u64
+            } else if a == "--release" || a == "--opt" {
+                profile = .Release
+                i = i + 1u64
+            } else if a == "--opt-level" {
+                let v = require_flag_value(args, i, "--opt-level")?
+                if !valid_opt_level(v) {
+                    fail cli_err("invalid --opt-level '${v}' (expected 0, 1, 2, 3, s, or z)")
+                }
+                opt_level = .Some(v)
+                i = i + 2u64
+            } else if a.starts_with("--opt-level=") {
+                let v = slice_owned(a, 12u64, a.len())
+                if !valid_opt_level(v) {
+                    fail cli_err("invalid --opt-level '${v}' (expected 0, 1, 2, 3, s, or z)")
+                }
+                opt_level = .Some(v)
+                i = i + 1u64
+            } else if a == "--force" {
+                force = true
+                i = i + 1u64
+            } else if a == "--clear-cache" {
+                clear_cache = true
+                i = i + 1u64
+            } else if a == "--print-cache-path" {
+                print_cache_path = true
+                i = i + 1u64
+            } else if a == "--keep-temp" {
+                keep_temp = true
+                i = i + 1u64
+            } else if a == "--cache-dir" {
+                let v = require_flag_value(args, i, "--cache-dir")?
+                cache_dir_override = .Some(v)
+                i = i + 2u64
+            } else if a.starts_with("--cache-dir=") {
+                let v = slice_owned(a, 12u64, a.len())
+                if v.is_empty() {
+                    fail cli_err("empty value for --cache-dir")
+                }
+                cache_dir_override = .Some(v)
+                i = i + 1u64
+            } else if a == "-e" || a == "--expr" {
+                let v = require_flag_value(args, i, a)?
+                target = v
+                is_expr = true
+                has_target = true
+                i = i + 2u64
+                break
+            } else if a.starts_with("--expr=") {
+                target = slice_owned(a, 7u64, a.len())
+                is_expr = true
+                has_target = true
+                i = i + 1u64
+                break
+            } else {
+                fail cli_err("unknown option '${a}' (run with --help for usage)")
+            }
+        } else {
+            target = a.clone()
+            has_target = true
+            i = i + 1u64
+            break
+        }
+    }
+
+    // Forward all remaining arguments verbatim to the script.
+    if i < args.len() && args[i] == "--" {
+        i = i + 1u64
+    }
+    while i < args.len() {
+        script_args.push(args[i].clone())
+        i = i + 1u64
+    }
+
+    if !has_target {
+        if clear_cache {
+            return .ClearCacheOnly { cache_dir_override, verbose }
+        }
+        if print_cache_path {
+            return .PrintCacheRoot { cache_dir_override }
+        }
+        fail cli_err("missing script file or -e/--expr (run with --help for usage)")
+    }
+
+    .Run(RunConfig {
+        target,
+        is_expr,
+        profile,
+        opt_level,
+        force,
+        clear_cache,
+        print_cache_path,
+        keep_temp,
+        verbose,
+        cache_dir_override,
+        script_args,
+    })
+}
+
+pub fn help_text() -> str {
+    "blood-script ${VERSION} — single-file script runner for Blood\n\nUSAGE:\n    blood-script [OPTIONS] <file.blood> [--] [script-args...]\n    blood-script [OPTIONS] -e, --expr <CODE> [--] [script-args...]\n\nOPTIONS:\n    --dev                   Build with dev profile (default, fast compile)\n    --release, --opt        Build with release profile (optimized binary)\n    --opt-level <LEVEL>     Explicit opt level (0, 1, 2, 3, s, z)\n    -e, --expr <CODE>       Run an inline Blood expression or snippet\n    --force                 Ignore cached binary and force a rebuild\n    --clear-cache           Remove all cached binaries and staging files\n    --cache-dir <DIR>       Override cache directory (beats BLOOD_SCRIPT_CACHE_DIR)\n    --print-cache-path      Print resolved cache binary path and exit\n    --keep-temp             Keep generated staging project directory\n    -v, --verbose           Log cache hits, keys, and build commands to stderr\n    -V, --version           Print version and exit\n    -h, --help              Print this help and exit\n\nFRONTMATTER:\n    Declare package metadata or dependencies at the top of a script:\n\n        //! ```blood\n        //! Package {\n        //!     name: \"demo\"\n        //!     deps: [Dep { name: \"csv\", source: .Blood }]\n        //! }\n        //! ```\n"
+}
+
+// ---- shebang, frontmatter, and inline expr processing ----------------------
+
+pub fn strip_shebang(raw: str) -> str {
+    let text = normalize_newlines(raw)
+    if !text.starts_with("#!") {
+        return text
+    }
+    let idx = try { text.find("\n")? } catch { std.NotFound { .. } => text.len() }
+    // Replace line 1 text with empty string, keeping the newline so line numbers stay intact.
+    slice_owned(text, idx, text.len())
+}
+
+fn is_frontmatter_open(line: str) -> bool {
+    let trimmed = trim_start_ws(line)
+    if !trimmed.starts_with("//!") {
+        return false
+    }
+    let after = trim_start_ws(slice_owned(trimmed, 3u64, trimmed.len())).trim()
+    after == "```blood"
+}
+
+fn is_frontmatter_close(line: str) -> bool {
+    let trimmed = trim_start_ws(line)
+    if !trimmed.starts_with("//!") {
+        return false
+    }
+    let after = trim_start_ws(slice_owned(trimmed, 3u64, trimmed.len())).trim()
+    after == "```"
+}
+
+fn strip_doc_prefix(line: str) -> str {
+    let trimmed = trim_start_ws(line)
+    if !trimmed.starts_with("//!") {
+        return line.clone()
+    }
+    let rest = slice_owned(trimmed, 3u64, trimmed.len())
+    if !rest.is_empty() && rest.byte(0u64) == 32u8 {
+        slice_owned(rest, 1u64, rest.len())
+    } else {
+        rest
+    }
+}
+
+pub fn extract_frontmatter(source: str) -> FrontmatterResult fails { ScriptError } {
+    let text = normalize_newlines(source)
+    let lines = text.split("\n")
+    let out_lines = Vec.new<str>()
+    let manifest_lines = Vec.new<str>()
+    let found_open = false
+    let found_close = false
+    let scanning_header = true
+
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        if found_open && !found_close {
+            if is_frontmatter_close(line) {
+                found_close = true
+                out_lines.push("")
+            } else {
+                let t = trim_start_ws(line)
+                if !t.starts_with("//!") {
+                    fail err("frontmatter line ${i + 1u64} must start with '//!'")
+                }
+                manifest_lines.push(strip_doc_prefix(line))
+                out_lines.push("")
+            }
+        } else if scanning_header && !found_open {
+            let trimmed = trim_start_ws(line)
+            if trimmed.is_empty() {
+                out_lines.push(line.clone())
+            } else if is_frontmatter_open(line) {
+                found_open = true
+                out_lines.push("")
+            } else if trimmed.starts_with("//!") {
+                out_lines.push(line.clone())
+            } else {
+                scanning_header = false
+                out_lines.push(line.clone())
+            }
+        } else {
+            out_lines.push(line.clone())
+        }
+        i = i + 1u64
+    }
+
+    if found_open && !found_close {
+        fail err("unterminated '//! ```blood' frontmatter block")
+    }
+
+    let clean_source = std.text.join(out_lines, "\n")
+    if !found_open {
+        return FrontmatterResult { manifest: .None, clean_source }
+    }
+    let manifest = std.text.join(manifest_lines, "\n")
+    FrontmatterResult { manifest: .Some(manifest), clean_source }
+}
+
+// Rewrites relative `path: "..."` values in inline package.blood frontmatter
+// against the script's directory so .Path dependencies stay valid in cache builds.
+pub fn rewrite_relative_manifest_paths(manifest: str, script_dir: str) -> str {
+    if script_dir.is_empty() {
+        return manifest.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(manifest.len() + 64u64)
+    let i: u64 = 0u64
+    let n = manifest.len()
+    while i < n {
+        let hit = try { manifest.find_from("path:", i)? } catch { std.NotFound { .. } => n }
+        if hit >= n {
+            let tail: view str = manifest[i..n]
+            out.push_str(tail)
+            break
+        }
+        // Check word boundary before "path:".
+        let is_boundary = if hit == 0u64 { true } else { !is_ident_char(manifest.byte(hit - 1u64)) }
+        let after_key = hit + 5u64
+        let prev_chunk: view str = manifest[i..after_key]
+        out.push_str(prev_chunk)
+        i = after_key
+        if !is_boundary {
+            continue
+        }
+        while i < n && is_ws(manifest.byte(i)) {
+            out.push_byte(manifest.byte(i))
+            i = i + 1u64
+        }
+        if i >= n || manifest.byte(i) != 34u8 {
+            continue
+        }
+        out.push_byte(34u8)
+        i = i + 1u64
+        let str_start = i
+        while i < n && manifest.byte(i) != 34u8 {
+            i = i + 1u64
+        }
+        if i >= n {
+            let tail: view str = manifest[str_start..n]
+            out.push_str(tail)
+            break
+        }
+        let raw_val = slice_owned(manifest, str_start, i)
+        if !raw_val.is_empty() && !is_absolute_path(raw_val) {
+            out.push_str(join_path(script_dir, raw_val))
+        } else {
+            out.push_str(raw_val)
+        }
+        out.push_byte(34u8)
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => manifest.clone() }
+}
+
+pub fn extract_namespace(source: str) -> Option<str> {
+    let lines = normalize_newlines(source).split("\n")
+    for line in lines {
+        let t = trim_start_ws(line)
+        if t.is_empty() || t.starts_with("//") {
+            continue
+        }
+        if t.starts_with("namespace ") || t.starts_with("namespace\t") {
+            let rest = trim_start_ws(slice_owned(t, 10u64, t.len()))
+            let end: u64 = 0u64
+            while end < rest.len() {
+                let b = rest.byte(end)
+                if b == 59u8 || is_ws(b) {
+                    break
+                }
+                end = end + 1u64
+            }
+            let ns = slice_owned(rest, 0u64, end)
+            if !ns.is_empty() {
+                return .Some(ns)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn has_manifest_entry(manifest: str) -> bool {
+    let lines = normalize_newlines(manifest).split("\n")
+    for line in lines {
+        let t = trim_start_ws(line)
+        if t.starts_with("//") {
+            continue
+        }
+        let hit = try { t.find("entry:")? } catch { std.NotFound { .. } => t.len() }
+        if hit < t.len() {
+            let is_boundary = if hit == 0u64 { true } else { !is_ident_char(t.byte(hit - 1u64)) }
+            if is_boundary {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn wrap_expr_source(raw: str) -> str {
+    let text = normalize_newlines(raw).trim()
+    if text.contains("fn main(") || text.contains("fn main (") {
+        if extract_namespace(text).is_some() {
+            return "${text}\n"
+        }
+        return "namespace script;\n${text}\n"
+    }
+    let is_stmt = text.contains(";")
+        || text.contains("\n")
+        || text.contains("write_out")
+        || text.contains("eprintln")
+        || text.contains("Process.exit")
+        || text.contains("std.os.print")
+        || text.starts_with("let ")
+        || text.starts_with("for ")
+        || text.starts_with("while ")
+        || text.starts_with("loop ")
+        || text.starts_with("if ")
+        || text.starts_with("match ")
+        || text.starts_with("provide ")
+    if is_stmt {
+        "namespace script;\npub fn main() {\n    provide { std.sys.Host } {\n        ${text}\n    }\n}\n"
+    } else {
+        let dollar = "$"
+        let interp = "${dollar}{_bs_val}"
+        "namespace script;\npub fn main() {\n    provide { std.sys.Host } {\n        let _bs_val = (${text})\n        let _bs_text = \"${interp}\\n\"\n        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(_bs_text))? } catch { std.sys.IoError { .. } => () }\n    }\n}\n"
+    }
+}
+
+pub fn ensure_namespace(source: str, fallback_ns: str) -> str {
+    if extract_namespace(source).is_some() {
+        return source.clone()
+    }
+    if source.starts_with("\n") {
+        // Fill blanked shebang line so subsequent line numbers stay exact.
+        "namespace ${fallback_ns};${source}"
+    } else {
+        "namespace ${fallback_ns};\n${source}"
+    }
+}
+
+pub fn profile_name(profile: Profile) -> str {
+    match profile {
+        .Dev => "dev",
+        .Release => "release",
+    }
+}
+
+pub fn compute_cache_key(
+    blood_version: str,
+    profile: Profile,
+    opt_level: Option<str>,
+    is_expr: bool,
+    manifest: str,
+    source: str,
+) -> str {
+    let h = Sha256.new()
+    h.update_field("schema", CACHE_SCHEMA)
+    h.update_field("blood", blood_version)
+    h.update_field("profile", profile_name(profile))
+    h.update_field("opt_level", opt_level ?? "")
+    h.update_field("kind", if is_expr { "expr" } else { "file" })
+    h.update_field("manifest", manifest)
+    h.update_field("source", source)
+    h.finish_hex()
+}
+
+pub fn prepare_script(
+    raw_source: str,
+    script_label: str,
+    script_dir: str,
+    is_expr: bool,
+    blood_version: str,
+    profile: Profile,
+    opt_level: Option<str>,
+) -> PreparedScript fails { ScriptError } {
+    let body = if is_expr {
+        wrap_expr_source(raw_source)
+    } else {
+        strip_shebang(raw_source)
+    }
+    let fm = extract_frontmatter(body)?
+    let fallback_ns = if is_expr { "script" } else { sanitize_pkg_name(file_stem(script_label)) }
+    let clean = ensure_namespace(fm.clean_source, fallback_ns)
+    let ns = extract_namespace(clean) ?? fallback_ns
+    let pkg_name = sanitize_pkg_name(ns)
+    let entry = "${ns}.main"
+
+    let (manifest, has_entry) = match fm.manifest {
+        .Some(m) => {
+            let rewritten = rewrite_relative_manifest_paths(m, script_dir)
+            let has_entry = has_manifest_entry(rewritten)
+            let normalized = if rewritten.ends_with("\n") { move rewritten } else { "${rewritten}\n" }
+            (normalized, has_entry)
+        }
+        .None => {
+            let gen = "Package {\n    name: \"${pkg_name}\"\n    entry: \"${entry}\"\n}\n"
+            (gen, true)
+        }
+    }
+
+    let cache_key = compute_cache_key(blood_version, profile, opt_level, is_expr, manifest, clean)
+    PreparedScript {
+        cache_key,
+        pkg_name,
+        module_name: sanitize_pkg_name(ns),
+        entry,
+        has_manifest_entry: has_entry,
+        manifest,
+        source: clean,
+    }
+}
+
+// ---- environment, toolchain discovery, and cache paths ---------------------
+
+pub fn resolve_cache_dir(override_dir: Option<str>) -> str needs { std.sys.Env } {
+    if override_dir is .Some(d) {
+        return normalize_slashes(d)
+    }
+    if std.sys.Env.var("BLOOD_SCRIPT_CACHE_DIR") is .Some(env_dir) {
+        if !env_dir.is_empty() {
+            return normalize_slashes(env_dir)
+        }
+    }
+    if is_windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            if !la.is_empty() { return join_path(la, "blood-script") }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(up) {
+            if !up.is_empty() { return join_path(up, "AppData/Local/blood-script") }
+        }
+        if std.sys.Env.var("TEMP") is .Some(tmp) {
+            if !tmp.is_empty() { return join_path(tmp, "blood-script") }
+        }
+        return "blood-script-cache"
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return join_path(xdg, "blood-script") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() { return join_path(home, ".cache/blood-script") }
+    }
+    "/tmp/blood-script"
+}
+
+fn bin_ext() -> str {
+    if is_windows() { ".exe" } else { "" }
+}
+
+fn cache_bin_path(cache_dir: str, cache_key: str) -> str {
+    join_path(join_path(cache_dir, "bin"), "${cache_key}${bin_ext()}")
+}
+
+fn find_blood_exe() -> str needs { std.sys.Env, std.sys.Fs } fails { ScriptError } {
+    let raw_path = std.sys.Env.var("PATH") ?? ""
+    let sep = if is_windows() { ";" } else { ":" }
+    let dirs = raw_path.split(sep)
+    for d in dirs {
+        let cleaned = strip_outer_quotes(d.trim())
+        if cleaned.is_empty() {
+            continue
+        }
+        if is_windows() {
+            let exe = join_path(cleaned, "blood.exe")
+            let found_exe = try { std.sys.Fs.exists(exe)? } catch { std.sys.IoError { .. } => false }
+            if found_exe { return exe }
+        }
+        let plain = join_path(cleaned, "blood")
+        let found_plain = try { std.sys.Fs.exists(plain)? } catch { std.sys.IoError { .. } => false }
+        if found_plain { return plain }
+    }
+    fail err("could not find 'blood' executable in PATH")
+}
+
+fn toolchain_fingerprint(blood_exe: str) -> str needs { std.sys.Fs } fails { ScriptError } {
+    let st = try {
+        std.sys.Fs.stat(blood_exe)?
+    } catch {
+        std.sys.IoError { .. } => fail err("cannot stat blood executable: ${blood_exe}"),
+    }
+    "${blood_exe}|${st.len}|${st.modified.ns}|${st.inode}|${st.inode_hi}"
+}
+
+fn probe_blood_version(blood_exe: str) -> str needs { std.sys.Process } fails { ScriptError } {
+    let cmd = std.sys.command(blood_exe)
+    std.sys.arg(mut cmd, "--version")
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail err("failed to run '${blood_exe} --version'"),
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail err("'blood --version' exited with code ${code}: ${out.stderr.trim()}")
+            }
+        }
+        .Signal { number } => fail err("'blood --version' terminated by signal ${number}"),
+        .Unknown => fail err("'blood --version' exited with unknown status"),
+    }
+    let ver = out.stdout.trim()
+    if ver.is_empty() {
+        fail err("'blood --version' returned empty output")
+    }
+    ver
+}
+
+// Uses executable metadata (path, size, mtime, inode) to skip spawning
+// `blood --version` on warm cache hits while still invalidating on upgrades.
+fn get_blood_version(
+    blood_exe: str,
+    cache_dir: str,
+    verbose: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ScriptError } {
+    let fp = toolchain_fingerprint(blood_exe)?
+    let stamp_path = join_path(cache_dir, "toolchain.txt")
+    let cached = try {
+        Option<str>.Some(std.sys.Fs.read_text(stamp_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+    if cached is .Some(content) {
+        let lines = normalize_newlines(content).split("\n")
+        if lines.len() >= 2u64 && lines[0] == fp && !lines[1].trim().is_empty() {
+            return lines[1].trim()
+        }
+    }
+    let ver = probe_blood_version(blood_exe)?
+    if verbose {
+        writeln_stderr("[blood-script] probed toolchain: ${ver}")
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(stamp_path, std.bytes.of_str("${fp}\n${ver}\n"))?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+    ver
+}
+
+// ---- subprocess execution & building ---------------------------------------
+
+fn exit_status_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => {
+            if number >= 127u8 { 255u8 } else { 128u8 + number }
+        }
+        .Unknown => 1u8,
+    }
+}
+
+fn run_inherit_streams(
+    program: str,
+    args: [str],
+    cwd: str,
+    inherit_stdout: bool,
+) -> u8 needs { std.sys.Process } fails { ScriptError } {
+    let argv = Vec.new<std.bytes.Bytes>()
+    let b0 = std.bytes.Bytes.new()
+    b0.push_str(program)
+    argv.push(move b0)
+    for a in args {
+        let bi = std.bytes.Bytes.new()
+        bi.push_str(a)
+        argv.push(move bi)
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    cmd.cwd = cwd.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: if inherit_stdout { .Inherit } else { .Null },
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let status = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail err("failed to execute '${program}'"),
+    }
+    exit_status_code(status)
+}
+
+fn run_inherit(
+    program: str,
+    args: [str],
+    cwd: str,
+) -> u8 needs { std.sys.Process } fails { ScriptError } {
+    run_inherit_streams(program, args, cwd, true)?
+}
+
+fn clear_cache_dir(
+    cache_dir: str,
+    verbose: bool,
+) -> () needs { std.sys.Fs, std.sys.Stdio } fails { ScriptError } {
+    let exists = try {
+        std.sys.Fs.exists(cache_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail err("cannot inspect cache directory: ${cache_dir}"),
+    }
+    if !exists {
+        if verbose {
+            writeln_stderr("[blood-script] cache directory does not exist: ${cache_dir}")
+        }
+        return
+    }
+    try {
+        std.sys.Fs.remove_tree(cache_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail err("failed to clear cache directory: ${cache_dir}"),
+    }
+    if verbose {
+        writeln_stderr("[blood-script] cleared cache: ${cache_dir}")
+    }
+}
+
+fn build_script(
+    blood_exe: str,
+    cache_dir: str,
+    prep: PreparedScript,
+    profile: Profile,
+    opt_level: Option<str>,
+    final_bin: str,
+    keep_temp: bool,
+    verbose: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ScriptError } {
+    let pid = std.sys.Process.pid()
+    let builds_dir = join_path(cache_dir, "builds")
+    let staging = join_path(builds_dir, "${prep.cache_key}-${pid}")
+    let src_dir = join_path(staging, "src")
+    let bin_dir = join_path(cache_dir, "bin")
+    let tmp_bin = join_path(staging, "out${bin_ext()}")
+
+    try {
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.write(join_path(staging, "package.blood"), std.bytes.of_str(prep.manifest))?
+        std.sys.Fs.write(
+            join_path(src_dir, "${prep.module_name}.blood"),
+            std.bytes.of_str(prep.source),
+        )?
+    } catch {
+        std.sys.IoError { .. } => fail err("failed to write staging project in ${staging}"),
+    }
+
+    let bargs = Vec.new<str>()
+    bargs.push("build")
+    if !prep.has_manifest_entry {
+        bargs.push(prep.entry.clone())
+    }
+    match profile {
+        .Dev => bargs.push("--dev"),
+        .Release => bargs.push("--release"),
+    }
+    if opt_level is .Some(lvl) {
+        bargs.push("--opt=${lvl}")
+    }
+    bargs.push("-o")
+    bargs.push(tmp_bin.clone())
+
+    if verbose {
+        let joined = std.text.join(bargs, " ")
+        writeln_stderr("[blood-script] cache miss (${prep.cache_key})")
+        writeln_stderr("[blood-script] building: ${blood_exe} ${joined}")
+    }
+
+    // Send blood build's "ok: built ..." stdout line to Null so script stdout stays clean.
+    // Compiler diagnostics still stream directly to inherited stderr.
+    let build_code = run_inherit_streams(blood_exe, bargs, staging, false)?
+    if build_code != 0u8 {
+        if !keep_temp {
+            let _ = try { std.sys.Fs.remove_tree(staging)? } catch { std.sys.IoError { .. } => () }
+        }
+        return build_code
+    }
+
+    let rename_ok = try {
+        std.sys.Fs.rename(tmp_bin, final_bin)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !rename_ok {
+        let winner_exists = try {
+            std.sys.Fs.exists(final_bin)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !winner_exists {
+            if !keep_temp {
+                let _ = try { std.sys.Fs.remove_tree(staging)? } catch { std.sys.IoError { .. } => () }
+            }
+            fail err("failed to publish built binary to ${final_bin}")
+        }
+    }
+
+    if !keep_temp {
+        let _ = try { std.sys.Fs.remove_tree(staging)? } catch { std.sys.IoError { .. } => () }
+    } else if verbose {
+        writeln_stderr("[blood-script] kept staging dir: ${staging}")
+    }
+    0u8
+}
+
+fn execute_run(cfg: RunConfig) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ScriptError } {
+    let cache_dir = resolve_cache_dir(cfg.cache_dir_override)
+    if cfg.clear_cache {
+        clear_cache_dir(cache_dir, cfg.verbose)?
+    }
+
+    let (raw_source, script_label, script_dir) = if cfg.is_expr {
+        (cfg.target.clone(), "expr", "")
+    } else {
+        let resolved = try {
+            std.sys.Fs.resolve(cfg.target)?
+        } catch {
+            std.sys.IoError { .. } => fail err("script not found: ${cfg.target}"),
+        }
+        let content = try {
+            std.sys.Fs.read_text(resolved)?
+        } catch {
+            std.sys.IoError { .. } => fail err("cannot read script: ${cfg.target}"),
+            std.Malformed { .. } => fail err("script is not valid UTF-8: ${cfg.target}"),
+        }
+        (content, resolved.clone(), parent_dir(resolved))
+    }
+
+    let blood_exe = find_blood_exe()?
+    let blood_version = get_blood_version(blood_exe, cache_dir, cfg.verbose)?
+    let prep = prepare_script(
+        raw_source,
+        script_label,
+        script_dir,
+        cfg.is_expr,
+        blood_version,
+        cfg.profile,
+        cfg.opt_level,
+    )?
+    let final_bin = cache_bin_path(cache_dir, prep.cache_key)
+
+    if cfg.print_cache_path {
+        writeln_stdout(final_bin)
+        return 0u8
+    }
+
+    let exists = try {
+        std.sys.Fs.exists(final_bin)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if cfg.force && exists {
+        let _ = try { std.sys.Fs.remove(final_bin)? } catch { std.sys.IoError { .. } => () }
+        exists = false
+    }
+
+    if !exists {
+        let build_code = build_script(
+            blood_exe,
+            cache_dir,
+            prep,
+            cfg.profile,
+            cfg.opt_level,
+            final_bin,
+            cfg.keep_temp,
+            cfg.verbose,
+        )?
+        if build_code != 0u8 {
+            return build_code
+        }
+    } else if cfg.verbose {
+        writeln_stderr("[blood-script] cache hit (${prep.cache_key}): ${final_bin}")
+    }
+
+    run_inherit(final_bin, cfg.script_args, "")?
+}
+
+fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let action = try {
+        parse_args(args)?
+    } catch {
+        ScriptError { message, exit_code } => {
+            writeln_stderr("error: ${message}")
+            return exit_code
+        }
+    }
+
+    match action {
+        .PrintHelp => {
+            write_stdout_str(help_text())
+            0u8
+        }
+        .PrintVersion => {
+            writeln_stdout("blood-script ${VERSION}")
+            0u8
+        }
+        .PrintCacheRoot { cache_dir_override } => {
+            writeln_stdout(resolve_cache_dir(cache_dir_override))
+            0u8
+        }
+        .ClearCacheOnly { cache_dir_override, verbose } => {
+            let dir = resolve_cache_dir(cache_dir_override)
+            try {
+                clear_cache_dir(dir, verbose)?
+                0u8
+            } catch {
+                ScriptError { message, exit_code } => {
+                    writeln_stderr("error: ${message}")
+                    exit_code
+                }
+            }
+        }
+        .Run(cfg) => {
+            try {
+                execute_run(cfg)?
+            } catch {
+                ScriptError { message, exit_code } => {
+                    writeln_stderr("error: ${message}")
+                    exit_code
+                }
+            }
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let code = run_cli()
+        if code != 0u8 {
+            std.sys.Process.exit(code)
+        }
+    }
+}

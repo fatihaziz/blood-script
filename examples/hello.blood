@@ -1,0 +1,12 @@
+#!/usr/bin/env blood-script
+namespace hello;
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let _ = try {
+            std.sys.Stdio.write_out(std.bytes.of_str("Hello from blood-script!\n"))?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}

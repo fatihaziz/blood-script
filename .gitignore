@@ -1,0 +1,13 @@
+# Blood build store and local outputs
+.blood/
+*.exe
+*.pdb
+*.o
+*.obj
+*.lib
+*.dylib
+*.so
+
+# Local scratch & cache
+tmp/
+.cache/

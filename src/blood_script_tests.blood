@@ -1,0 +1,124 @@
+namespace blood_script;
+
+test "sha256 NIST vectors" {
+    assert sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "sha256 streaming matches one-shot" {
+    let h = Sha256.new()
+    h.update(std.bytes.of_str("ab"))
+    h.update(std.bytes.of_str("c"))
+    assert h.finish_hex() == sha256_str("abc")
+}
+
+test "strip_shebang preserves line numbers" {
+    let src = "#!/usr/bin/env blood-script\nnamespace demo;\npub fn main() {}\n"
+    let stripped = strip_shebang(src)
+    assert stripped == "\nnamespace demo;\npub fn main() {}\n"
+    assert stripped.split("\n").len() == src.split("\n").len()
+}
+
+test "strip_shebang leaves crlf normalized with same line count" {
+    let src = "#!/usr/bin/env blood-script\r\nnamespace demo;\r\n"
+    let stripped = strip_shebang(src)
+    assert stripped == "\nnamespace demo;\n"
+}
+
+test "extract_frontmatter extracts manifest and preserves lines" {
+    let src = "#!/usr/bin/env blood-script\n//! ```blood\n//! Package {\n//!     name: \"fm\"\n//! }\n//! ```\nnamespace fm;\npub fn main() {}\n"
+    let stripped = strip_shebang(src)
+    let fm = extract_frontmatter(stripped)?
+    assert fm.manifest is .Some(m) && m == "Package {\n    name: \"fm\"\n}"
+    assert fm.clean_source == "\n\n\n\n\n\nnamespace fm;\npub fn main() {}\n"
+    assert fm.clean_source.split("\n").len() == src.split("\n").len()
+}
+
+test "extract_frontmatter rejects unterminated block" {
+    let failed = try {
+        let _ = extract_frontmatter("//! ```blood\n//! Package { name: \"x\" }\n")?
+        false
+    } catch {
+        ScriptError { .. } => true,
+    }
+    assert failed
+}
+
+test "rewrite_relative_manifest_paths resolves relative deps only" {
+    let manifest = "Package {\n    deps: [\n        Dep { name: \"a\", source: .Path { path: \"../lib\" } }\n        Dep { name: \"b\", source: .Path { path: \"/abs/lib\" } }\n    ]\n}"
+    let rewritten = rewrite_relative_manifest_paths(manifest, "/work/scripts")
+    assert rewritten.contains("path: \"/work/scripts/../lib\"")
+    assert rewritten.contains("path: \"/abs/lib\"")
+}
+
+test "extract_namespace and ensure_namespace" {
+    assert extract_namespace("// comment\n\nnamespace alpha;\n") == .Some("alpha")
+    assert extract_namespace("pub fn main() {}\n") == .None
+    assert ensure_namespace("\npub fn main() {}\n", "demo") == "namespace demo;\npub fn main() {}\n"
+}
+
+test "wrap_expr_source handles expression, statements, and full main" {
+    let expr = wrap_expr_source("2i64 + 2i64")
+    assert expr.contains("let _bs_val = (2i64 + 2i64)")
+
+    let stmt = wrap_expr_source("let x: i64 = 1; std.sys.Process.exit(0u8)")
+    assert stmt.contains("provide { std.sys.Host }")
+    assert !stmt.contains("let _bs_val")
+
+    let full = wrap_expr_source("pub fn main() {}")
+    assert full.starts_with("namespace script;\n")
+}
+
+test "parse_args forwards flags after script path" {
+    let args: [str; 5] = ["--release", "--verbose", "tool.blood", "--verbose", "arg2"]
+    let action = parse_args(args)?
+    match action {
+        .Run(cfg) => {
+            assert cfg.target == "tool.blood"
+            assert !cfg.is_expr
+            assert cfg.profile == .Release
+            assert cfg.verbose
+            assert cfg.script_args.len() == 2u64
+            assert cfg.script_args[0] == "--verbose"
+            assert cfg.script_args[1] == "arg2"
+        }
+        _ => assert false,
+    }
+}
+
+test "parse_args supports expr mode and clear-cache" {
+    let eargs: [str; 3] = ["-e", "1i64 + 2i64", "x"]
+    match parse_args(eargs)? {
+        .Run(cfg) => {
+            assert cfg.is_expr
+            assert cfg.target == "1i64 + 2i64"
+            assert cfg.script_args.len() == 1u64
+            assert cfg.script_args[0] == "x"
+        }
+        _ => assert false,
+    }
+
+    let cargs: [str; 1] = ["--clear-cache"]
+    match parse_args(cargs)? {
+        .ClearCacheOnly { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "cache key changes on source, manifest, profile, and blood version" {
+    let base = compute_cache_key("blood 0.0.19", .Dev, .None, false, "Package { name: \"a\" }", "pub fn main() {}")
+    assert base == compute_cache_key("blood 0.0.19", .Dev, .None, false, "Package { name: \"a\" }", "pub fn main() {}")
+    assert base != compute_cache_key("blood 0.0.20", .Dev, .None, false, "Package { name: \"a\" }", "pub fn main() {}")
+    assert base != compute_cache_key("blood 0.0.19", .Release, .None, false, "Package { name: \"a\" }", "pub fn main() {}")
+    assert base != compute_cache_key("blood 0.0.19", .Dev, .Some("3"), false, "Package { name: \"a\" }", "pub fn main() {}")
+    assert base != compute_cache_key("blood 0.0.19", .Dev, .None, false, "Package { name: \"b\" }", "pub fn main() {}")
+    assert base != compute_cache_key("blood 0.0.19", .Dev, .None, false, "Package { name: \"a\" }", "pub fn main() { }")
+}
+
+test "sanitize_pkg_name normalizes hyphens and leading digits" {
+    assert sanitize_pkg_name("my-tool.v2") == "my_tool_v2"
+    assert sanitize_pkg_name("123-run") == "_123_run"
+    assert sanitize_pkg_name("") == "script"
+}

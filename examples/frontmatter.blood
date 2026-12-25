@@ -1,0 +1,18 @@
+#!/usr/bin/env blood-script
+//! ```blood
+//! Package {
+//!     name: "frontmatter_demo"
+//!     caps: [.Stdio, .Env]
+//! }
+//! ```
+namespace frontmatter_demo;
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let _ = try {
+            std.sys.Stdio.write_out(std.bytes.of_str("Inline package.blood frontmatter works!\n"))?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+    }
+}
