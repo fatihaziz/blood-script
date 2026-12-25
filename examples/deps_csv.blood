@@ -1,0 +1,33 @@
+#!/usr/bin/env blood-script
+//! ```blood
+//! Package {
+//!     name: "deps_csv"
+//!     caps: [.Stdio]
+//!     deps: [Dep { name: "csv", source: .Blood }]
+//! }
+//! ```
+namespace deps_csv;
+
+pub fn main() {
+    let data = std.bytes.of_str("lang,compile_s,cpu_s\nrust,12.21,30.4\nblood,2.61,5.2\n")
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(csv.bom_len(data), 1u64)
+    let rec = csv.OwnedRecord.new()
+    let rows: u64 = 0u64
+    let _ = try {
+        while cur.next_record(data, opts, mut rec)? is .Some(_) {
+            rows = rows + 1u64
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    provide { std.sys.Host } {
+        let _ = try {
+            std.sys.Stdio.write_out(std.bytes.of_str("parsed_csv_rows=${rows}\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}

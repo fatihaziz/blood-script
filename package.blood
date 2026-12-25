@@ -1,6 +1,6 @@
 Package {
     name: "blood_script"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "blood_script.main"
     src: "src"
     caps: [.Fs, .Env, .Stdio, .Process]

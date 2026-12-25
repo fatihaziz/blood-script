@@ -38,11 +38,13 @@ try {
     # 1. --version and --help
     $ver = (& $exe --version 2>&1) -join "`n"
     Assert-Eq $LASTEXITCODE 0 "--version exit code"
-    Assert-Contains $ver "blood-script" "--version output"
+    Assert-Contains $ver "blood-script 0.2.0" "--version output"
 
     $help = (& $exe --help 2>&1) -join "`n"
     Assert-Eq $LASTEXITCODE 0 "--help exit code"
     Assert-Contains $help "--clear-cache" "--help lists --clear-cache"
+    Assert-Contains $help "--lto" "--help lists --lto"
+    Assert-Contains $help "--out" "--help lists --out"
 
     # 2. Cold compile + run of hello.blood (shebang stripped)
     $hello = Join-Path $repoRoot "examples\hello.blood"
@@ -123,18 +125,44 @@ try {
     Assert-Eq $LASTEXITCODE 0 "-e exit code"
     Assert-Eq $exprOut.Trim() "42" "-e evaluates expression"
 
-    # 10. Frontmatter example
+    # 10. Frontmatter example (caps only)
     $fmScript = Join-Path $repoRoot "examples\frontmatter.blood"
     $fmOut = (& $exe --cache-dir $cacheDir $fmScript 2>&1) -join "`n"
     Assert-Eq $LASTEXITCODE 0 "frontmatter.blood exit code"
     Assert-Contains $fmOut "Inline package.blood frontmatter works!" "frontmatter.blood output"
 
-    # 11. --force rebuilds even on warm hit
+    # 11. Frontmatter with external .Blood dependency (auto blood pkg lock)
+    $depsScript = Join-Path $repoRoot "examples\deps_csv.blood"
+    $depsOut = (& $exe --cache-dir $cacheDir -v $depsScript 2>&1) -join "`n"
+    Assert-Eq $LASTEXITCODE 0 "deps_csv.blood exit code"
+    Assert-Contains $depsOut "locking deps:" "deps_csv.blood runs blood pkg lock"
+    Assert-Contains $depsOut "parsed_csv_rows=3" "deps_csv.blood parses CSV via pkg/csv"
+
+    # 12. Stdin script mode (-)
+    $stdinOut = (Get-Content -Raw $hello | & $exe --cache-dir $cacheDir - 2>&1) -join "`n"
+    Assert-Eq $LASTEXITCODE 0 "stdin '-' exit code"
+    Assert-Contains $stdinOut "Hello from blood-script!" "stdin '-' runs script"
+
+    # 13. Build-only standalone export (-o)
+    $exportedExe = Join-Path $tmpRoot "exported\hello-standalone.exe"
+    $exportOut = (& $exe --cache-dir $cacheDir -o $exportedExe $hello 2>&1) -join "`n"
+    Assert-Eq $LASTEXITCODE 0 "-o export exit code"
+    Assert-Eq $exportOut.Trim() "" "-o does not execute the script"
+    if (-not (Test-Path $exportedExe)) {
+        Write-Host "FAIL: exported binary missing at $exportedExe" -ForegroundColor Red
+        $failed++
+    } else {
+        $runExported = (& $exportedExe 2>&1) -join "`n"
+        Assert-Eq $LASTEXITCODE 0 "exported binary exit code"
+        Assert-Contains $runExported "Hello from blood-script!" "exported binary runs standalone"
+    }
+
+    # 14. --force rebuilds even on warm hit
     $forceOut = (& $exe --cache-dir $cacheDir --force -v $hello 2>&1) -join "`n"
     Assert-Eq $LASTEXITCODE 0 "--force exit code"
     Assert-Contains $forceOut "cache miss" "--force triggers rebuild"
 
-    # 12. --clear-cache removes cached directory
+    # 15. --clear-cache removes cached directory
     & $exe --cache-dir $cacheDir --clear-cache -v | Out-Null
     Assert-Eq $LASTEXITCODE 0 "--clear-cache exit code"
     if (Test-Path $cacheDir) {

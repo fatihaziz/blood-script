@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and lld (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld
+
+      - name: Install Blood v0.0.23 (SHA-256 verified)
+        shell: bash
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64)
+              archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+              sha="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+              ;;
+            Linux-ARM64)
+              archive="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+              sha="d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e"
+              ;;
+            macOS-ARM64)
+              archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+              sha="f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
+              ;;
+            Windows-X64)
+              archive="blood-${BLOOD_VERSION}-windows-x86_64.zip"
+              sha="5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+              ;;
+            *)
+              echo "Unsupported runner: $RUNNER_OS-$RUNNER_ARCH"
+              exit 1
+              ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${sha}  ${archive}" | sha256sum -c -
+          else
+            echo "${sha}  ${archive}" | shasum -a 256 -c -
+          fi
+          mkdir -p blood
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            "$SYSTEMROOT/System32/tar.exe" -xf "$archive" -C blood
+            echo "${RUNNER_TEMP}\\blood\\bin" >> "$GITHUB_PATH"
+          else
+            tar -xzf "$archive" -C blood
+            echo "${RUNNER_TEMP}/blood" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check, lint, test, and build
+        shell: bash
+        run: |
+          blood --version
+          blood check --all-errors
+          blood lint
+          blood test
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            blood build --release -o blood-script.exe
+          else
+            blood build --release -o blood-script
+          fi
+
+      - name: Run integration tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -File tests/integration.ps1 ./blood-script.exe
+
+      - name: Run CLI smoke tests (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cache_dir="$RUNNER_TEMP/bs-cache"
+          ./blood-script --version
+          ./blood-script --cache-dir "$cache_dir" -v examples/hello.blood | grep -q "Hello from blood-script!"
+          ./blood-script --cache-dir "$cache_dir" -v examples/hello.blood 2>&1 | grep -q "cache hit"
+          ./blood-script --cache-dir "$cache_dir" -e "20i64 + 22i64" | grep -qx "42"
+          ./blood-script --cache-dir "$cache_dir" examples/frontmatter.blood | grep -q "Inline package.blood frontmatter works!"
+          ./blood-script --cache-dir "$cache_dir" examples/deps_csv.blood | grep -qx "parsed_csv_rows=3"
+          cat examples/hello.blood | ./blood-script --cache-dir "$cache_dir" - | grep -q "Hello from blood-script!"
+          ./blood-script --cache-dir "$cache_dir" -o "$RUNNER_TEMP/hello-exported" examples/hello.blood
+          "$RUNNER_TEMP/hello-exported" | grep -q "Hello from blood-script!"
+          ./blood-script --cache-dir "$cache_dir" --clear-cache
